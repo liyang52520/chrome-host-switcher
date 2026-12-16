@@ -125,8 +125,7 @@ cd proxy && ./install-launchd.sh
 - `HOSTSWITCHER_SOCKS_PORT` — SOCKS5 listen port (default: 1080)
 - `HOSTSWITCHER_ADMIN_PORT` — Admin HTTP server port (default: 1081)
 - `HOSTSWITCHER_ADMIN_BODY_LIMIT` — Admin POST body size limit (default: 100MB)
-- `HOSTSWITCHER_TOKEN` — Admin API auth token. If unset, proxy auto-generates a random token and writes it to `~/.hostswitcher/token` (mode 0600) on first start. The token must be configured in the extension's settings (⚙ button) before rules can be pushed.
-- `HOSTSWITCHER_DATA_DIR` — Data directory for `rules.json` / `token` (default: `~/.hostswitcher`). Used by tests to avoid touching the real state.
+- `HOSTSWITCHER_DATA_DIR` — Data directory for `rules.json` (default: `~/.hostswitcher`). Used by tests to avoid touching the real state.
 - `HOSTSWITCHER_UPSTREAM` — Upstream for unmatched traffic: `socks5://[user:pass@]host:port`, `http://[user:pass@]host:port` (HTTP CONNECT), `auto` (follow the macOS system proxy), or `off` (force direct). **Unset on macOS = `auto`**; unset elsewhere = `off`. An invalid scheme/port makes the proxy exit with a config error at startup.
 - `HOSTSWITCHER_UPSTREAM_FALLBACK` — `fail` (default) returns a SOCKS5 error when the upstream is unreachable; `direct` falls back to a direct connection.
 - `HOSTSWITCHER_UPSTREAM_REFRESH_MS` — `auto` mode re-detection interval (default: 5000, minimum 50).
@@ -135,13 +134,14 @@ cd proxy && ./install-launchd.sh
 ## Persistence & Auth
 
 - **Rules**: Proxy persists rules to `~/.hostswitcher/rules.json` (JSON: `{version, rules, savedAt}`). On restart, rules are loaded from disk. The extension also re-pushes rules on health-check recovery (dead→alive transition) or version mismatch.
-- **Token**: `~/.hostswitcher/token` (mode 0600). The extension reads it via the settings UI; all `/rules` GET/POST requests must include `Authorization: Bearer <token>`. `/status` is public (no rules content exposed; it does report upstream host/port but never credentials).
+- **No auth**: The admin API is unauthenticated. The tool is local-only, so a token was only extra setup friction; it has been removed (proxy, extension settings UI, and storage key). `/rules` GET/POST require no headers. Localhost binding (`127.0.0.1`) plus the `chrome-extension://`-only CORS reflection are the remaining boundary.
 - **Version sync**: Each rule push includes an incrementing version number. `GET /status` returns the current `rulesVersion`. The extension's health check compares versions and re-pushes on mismatch, preventing silent rule loss after proxy restart.
 
-## Import/Export
+## Editor
 
-- **Export**: Click "导出" to download all groups + global state as a JSON file (`hostswitcher-export-YYYY-MM-DD.json`).
-- **Import**: Click "导入" to load a previously exported JSON file. Same-ID groups can be overwritten or skipped (user chooses via confirm dialog).
+- The textarea is transparent and sits above a `<pre>` highlight layer (`highlightHostsText()` in `lib/parser.js`) plus a line-number gutter. All three must share identical font metrics, padding, and border widths or the text will drift out of alignment; the gutter uses a smaller font (11px) but pins each row to the body line height (19.375px) with flex centering.
+- The gutter only numbers up to the last non-blank line (`visibleLineCount()`), so pressing Enter at the end does not grow the numbers.
+- No import/export: rules are edited in place and persisted via `chrome.storage.local`; the JSON import/export buttons were removed.
 
 ## Conflict Visualization
 

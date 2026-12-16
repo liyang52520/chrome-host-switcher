@@ -54,17 +54,7 @@ cd proxy
 ./start-proxy.sh
 ```
 
-### 3. 配置 token
-
-代理首次启动会生成随机 token 写入 `~/.hostswitcher/token`，扩展推送规则时要带它。
-
-```bash
-cat ~/.hostswitcher/token | pbcopy   # 复制完整内容
-```
-
-点击 popup 里的 **⚙** → 粘贴 → **保存**。保存成功后会立刻验证鉴权，失败会直接提示。
-
-### 4. 添加规则
+### 3. 添加规则
 
 点击 Chrome 工具栏图标打开 popup：
 
@@ -217,22 +207,21 @@ Chrome 的 SOCKS5 代理指向 `127.0.0.1:1080`（扩展自动配置），代理
 | `HOSTSWITCHER_SOCKS_PORT` | `1080` | SOCKS5 监听端口 |
 | `HOSTSWITCHER_ADMIN_PORT` | `1081` | 管理 HTTP 接口端口 |
 | `HOSTSWITCHER_ADMIN_BODY_LIMIT` | `100MB` | POST body 大小上限 |
-| `HOSTSWITCHER_DATA_DIR` | `~/.hostswitcher` | `rules.json` / `token` 存放目录 |
-| `HOSTSWITCHER_TOKEN` | 自动生成 | 管理 API 鉴权 token，覆盖文件读取 |
+| `HOSTSWITCHER_DATA_DIR` | `~/.hostswitcher` | `rules.json` 存放目录 |
 
 ### 管理 API
 
-| 方法 | 路径 | 鉴权 | 说明 |
-|---|---|---|---|
-| `GET` | `/status` | 否 | 运行状态 + 上游配置 + 探测诊断（不含凭据） |
-| `GET` | `/rules` | 是 | 当前规则列表 |
-| `POST` | `/rules` | 是 | 更新规则（带版本号） |
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/status` | 运行状态 + 上游配置 + 探测诊断（不含凭据） |
+| `GET` | `/rules` | 当前规则列表 |
+| `POST` | `/rules` | 更新规则（带版本号） |
 
 ### 数据与安全
 
 - 规则持久化在 `~/.hostswitcher/rules.json`，重启不丢；代理重启后扩展会自动重推
-- token 在 `~/.hostswitcher/token`（权限 `0600`），所有 `/rules` 请求必须带 `Authorization: Bearer <token>`
-- 管理接口只监听 `127.0.0.1`，且只对 `chrome-extension://` 来源反射 CORS
+- 管理接口**不鉴权**：它只监听 `127.0.0.1`，默认也只在本机使用，加 token 只会徒增配置负担
+- 管理接口只对 `chrome-extension://` 来源反射 CORS，避免普通网页 JS 跨域读取规则
 
 ---
 
