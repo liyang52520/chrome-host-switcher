@@ -10,6 +10,7 @@ Host Switcher is a Chrome extension + Node.js SOCKS5 proxy that rewrites TCP con
 
 - Chrome extension manages rules in a SwitchHost-style UI → saves to chrome.storage.local → pushes to proxy's admin HTTP API → sets Chrome's SOCKS5 proxy
 - Node.js proxy receives SOCKS5 connections → matches host:port against rules → rewrites target if matched
+- Unmatched traffic is chained to an upstream (SOCKS5 or HTTP CONNECT) — on macOS it follows the system proxy by default, so a VPN/Clash system proxy keeps working; `HOSTSWITCHER_UPSTREAM=off` forces direct connections
 
 ## Directory Structure
 
@@ -30,7 +31,8 @@ proxy/                         ← Node.js SOCKS5 代理
 └── start-proxy.sh
 
 test/
-└── parser.test.js             ← parser.js 的自动化测试
+├── parser.test.js             ← parser.js 的自动化测试
+└── proxy-upstream.test.js     ← 上游串联（Clash 等）集成测试，自带 mock SOCKS5 上游
 
 CLAUDE.md
 README.md
@@ -42,7 +44,45 @@ README.md
 - `extension/background.js` — Service worker: manages Chrome proxy settings via `chrome.proxy.settings`, pushes compiled rules to proxy admin endpoint (`127.0.0.1:1081/rules`), persists rules to `chrome.storage.local`
 - `extension/popup.js` — Popup UI logic (group list + hosts text editor), debounce auto-save, inline rename via dblclick
 - `extension/lib/parser.js` — Pure parsing functions (`parseBatchLine`, `parseBatchText`, `compileActiveRules`, `countGroup`), works in both browser `<script>` and Node.js `require()`
-- `proxy/proxy.js` — Node.js SOCKS5 proxy (net.createServer) on 127.0.0.1:1080, admin HTTP server on 127.0.0.1:1081, rules stored in memory (lost on restart, re-pushed by extension on startup/health-check recovery)
+- `proxy/proxy.js` — Node.js SOCKS5 proxy (net.createServer) on 127.0.0.1:1080, admin HTTP server on 127.0.0.1:1081, rules stored in memory (lost on restart, re-pushed by extension on startup/health-check recovery). Matched rules connect directly to the rewritten target; unmatched traffic either connects directly or is chained through an upstream SOCKS5 (`HOSTSWITCHER_UPSTREAM`), forwarding the hostname unresolved (ATYP=0x03) so the upstream does DNS and can apply its own domain rules.
+
+## Upstream Chaining (Clash interop)
+
+Chrome's extension-level proxy settings outrank the OS system proxy, so while Host Switcher is on, the VPN/Clash system proxy is ignored for Chrome. **On macOS the proxy therefore defaults to `auto`** (`HOSTSWITCHER_UPSTREAM` unset ⇒ `auto`); otherwise unmatched traffic would become a bare direct connection and sites like Google would break whenever the extension is on.
+
+Three modes:
+
+```bash
+# auto (macOS default): follow the system proxy — VPN/Clash toggling its system proxy chains/un-chains automatically
+HOSTSWITCHER_UPSTREAM=auto ./start-proxy.sh
+
+# fixed: pin an explicit upstream (SOCKS5 or HTTP CONNECT)
+HOSTSWITCHER_UPSTREAM=socks5://127.0.0.1:7890 ./start-proxy.sh
+HOSTSWITCHER_UPSTREAM=http://127.0.0.1:7890 ./start-proxy.sh
+
+# off: force direct connections, ignore the system proxy
+HOSTSWITCHER_UPSTREAM=off ./start-proxy.sh
+```
+
+- Matched rules stay **direct** (intranet/test targets must not be re-proxied)
+- Unmatched traffic goes to the upstream; `HOSTSWITCHER_UPSTREAM=off` (or unset on non-macOS) keeps direct behavior
+- Domains are passed through to the upstream unresolved, so upstream DNS/rules apply (also avoids local `/etc/hosts` and local DNS poisoning)
+
+### auto mode
+
+Reads the macOS system proxy config via `scutil --proxy` (startup: `execFileSync`; afterwards: non-blocking `execFile` on a timer, default 5000ms / `HOSTSWITCHER_UPSTREAM_REFRESH_MS`). Clash/FlClash set http/https/socks together when their system proxy is enabled, so `SOCKSEnable/SOCKSProxy/SOCKSPort` is the source of truth; an HTTP-only system proxy is used as an HTTP CONNECT upstream.
+
+- `scutil` is invoked via absolute path (`/usr/sbin/scutil`, override with `HOSTSWITCHER_SCUTIL`). A bare `scutil` lookup fails with ENOENT under launchd, whose PATH lacks `/usr/sbin` — that silently degraded auto mode to direct.
+- Detection result changes are logged; unchanged results are not (avoids log spam)
+- If the detected proxy points at this proxy's own `SOCKS_PORT`/`ADMIN_PORT` it is ignored (loop prevention)
+- PAC system proxies log a notice and fall back to direct
+- `scutil` failure keeps the previous result rather than breaking traffic; the failure is reported via `GET /status` → `upstream.probe`
+- macOS-only (needs `scutil`)
+
+Other knobs:
+
+- `HOSTSWITCHER_UPSTREAM_FALLBACK=direct` falls back to a direct connection when the upstream is unreachable; default `fail` returns a SOCKS5 error to the client
+- `GET /status` reports `upstream: {enabled, mode, scheme, host, port, fallback, probe}` (never credentials). The popup status bar renders this as the unmatched-traffic exit, e.g. `其余流量 → socks5://127.0.0.1:7890`.
 
 ## Rule Format
 
@@ -55,10 +95,24 @@ Each line in a group: `<targetIP[:port]>  <matchHost[:port]>` (space-separated, 
 
 ```bash
 # Run tests
-node test/parser.test.js
+node test/parser.test.js          # 纯函数单测
+node test/proxy-upstream.test.js  # 上游串联集成测试（自带 mock SOCKS5/HTTP 上游，无需 Clash）
 
 # Start the proxy (foreground)
 cd proxy && ./start-proxy.sh
+
+# Start the proxy chained to Clash's mixed-port (fixed upstream)
+cd proxy && HOSTSWITCHER_UPSTREAM=socks5://127.0.0.1:7890 ./start-proxy.sh
+
+# Start the proxy auto-following the macOS system proxy (this is the default on macOS)
+cd proxy && HOSTSWITCHER_UPSTREAM=auto ./start-proxy.sh
+
+# Force direct connections for unmatched traffic
+cd proxy && HOSTSWITCHER_UPSTREAM=off ./start-proxy.sh
+
+# Install as a launchd service (auto-start / auto-restart). HOSTSWITCHER_* set in
+# the current shell are baked into the generated plist.
+cd proxy && ./install-launchd.sh
 
 # Load extension in Chrome
 # 1. Go to chrome://extensions
@@ -72,11 +126,16 @@ cd proxy && ./start-proxy.sh
 - `HOSTSWITCHER_ADMIN_PORT` — Admin HTTP server port (default: 1081)
 - `HOSTSWITCHER_ADMIN_BODY_LIMIT` — Admin POST body size limit (default: 100MB)
 - `HOSTSWITCHER_TOKEN` — Admin API auth token. If unset, proxy auto-generates a random token and writes it to `~/.hostswitcher/token` (mode 0600) on first start. The token must be configured in the extension's settings (⚙ button) before rules can be pushed.
+- `HOSTSWITCHER_DATA_DIR` — Data directory for `rules.json` / `token` (default: `~/.hostswitcher`). Used by tests to avoid touching the real state.
+- `HOSTSWITCHER_UPSTREAM` — Upstream for unmatched traffic: `socks5://[user:pass@]host:port`, `http://[user:pass@]host:port` (HTTP CONNECT), `auto` (follow the macOS system proxy), or `off` (force direct). **Unset on macOS = `auto`**; unset elsewhere = `off`. An invalid scheme/port makes the proxy exit with a config error at startup.
+- `HOSTSWITCHER_UPSTREAM_FALLBACK` — `fail` (default) returns a SOCKS5 error when the upstream is unreachable; `direct` falls back to a direct connection.
+- `HOSTSWITCHER_UPSTREAM_REFRESH_MS` — `auto` mode re-detection interval (default: 5000, minimum 50).
+- `HOSTSWITCHER_SCUTIL` — Path to the `scutil` binary used by `auto` mode (default `/usr/sbin/scutil`). Tests inject a fake one here.
 
 ## Persistence & Auth
 
 - **Rules**: Proxy persists rules to `~/.hostswitcher/rules.json` (JSON: `{version, rules, savedAt}`). On restart, rules are loaded from disk. The extension also re-pushes rules on health-check recovery (dead→alive transition) or version mismatch.
-- **Token**: `~/.hostswitcher/token` (mode 0600). The extension reads it via the settings UI; all `/rules` GET/POST requests must include `Authorization: Bearer <token>`. `/status` is public (no rules content exposed).
+- **Token**: `~/.hostswitcher/token` (mode 0600). The extension reads it via the settings UI; all `/rules` GET/POST requests must include `Authorization: Bearer <token>`. `/status` is public (no rules content exposed; it does report upstream host/port but never credentials).
 - **Version sync**: Each rule push includes an incrementing version number. `GET /status` returns the current `rulesVersion`. The extension's health check compares versions and re-pushes on mismatch, preventing silent rule loss after proxy restart.
 
 ## Import/Export

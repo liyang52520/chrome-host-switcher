@@ -220,8 +220,8 @@ function setStatus(running, info, autoDisabled) {
   if (running) {
     dot.className = 'dot ok';
     const enabledCount = state.groups.filter((g) => g && g.enabled === true).length;
-    text.textContent = '代理运行中 \u00b7 ' + enabledCount + ' 个组已启用';
-    text.title = '';
+    text.textContent = '代理运行中 \u00b7 ' + enabledCount + ' 个组已启用' + describeUpstream(info);
+    text.title = describeUpstreamTitle(info);
     if (ge) {
       ge.disabled = false;
       ge.checked = state.globalEnabled;
@@ -237,6 +237,35 @@ function setStatus(running, info, autoDisabled) {
       ge.checked = false;
     }
   }
+}
+
+// 未命中流量的出口是「开了插件后 Google 打不开」这类问题的关键信息：
+// 扩展级代理会盖掉系统代理，如果未命中流量既不走上游也不是有意直连，用户就会一脸问号。
+function describeUpstream(info) {
+  const up = info && info.upstream;
+  if (!up) return '';
+  if (up.enabled) return ' \u00b7 其余流量 \u2192 ' + (up.scheme || 'socks5') + '://' + up.host + ':' + up.port;
+  if (up.mode === 'auto') {
+    // auto 模式没串上：探测失败要给提示，系统代理本身没开则是正常状态
+    if (up.probe && up.probe.ok === false) return ' \u00b7 系统代理探测失败';
+    return ' \u00b7 其余流量直连';
+  }
+  if (up.mode === 'off') return ' \u00b7 其余流量直连';
+  return '';
+}
+
+function describeUpstreamTitle(info) {
+  const up = info && info.upstream;
+  if (!up) return '';
+  if (up.enabled) {
+    return '未命中规则的流量经上游 ' + (up.scheme || 'socks5') + '://' + up.host + ':' + up.port +
+      ' 转发（mode=' + up.mode + ', fallback=' + up.fallback + '）';
+  }
+  if (up.mode === 'auto' && up.probe && up.probe.ok === false) {
+    return '自动跟随系统代理失败：' + up.probe.error +
+      '。未命中流量将直连，可能需要手动设置 HOSTSWITCHER_UPSTREAM。';
+  }
+  return '未命中规则的流量直连（未启用上游，或系统代理未开启）';
 }
 
 // ---- Persistence ----
