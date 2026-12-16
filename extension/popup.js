@@ -609,5 +609,7 @@ $('globalEnabled').addEventListener('change', async (e) => {
 
 // 启动
 initState();
-// 定时轮询代理状态（5 秒间隔：足够及时检测代理启停，避免过度请求）
-const statusPollTimer = setInterval(refreshStatus, 5000);
+// 定时轮询代理状态。proxy 侧已经改成事件驱动（系统代理一变立刻重探），
+// 所以这里只需要把"代理侧的新结论"尽快搬到 UI 上：1.5s 一次本地回环请求，代价可忽略。
+const STATUS_POLL_MS = 1500;
+const statusPollTimer = setInterval(refreshStatus, STATUS_POLL_MS);

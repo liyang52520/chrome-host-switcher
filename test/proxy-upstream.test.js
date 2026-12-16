@@ -329,6 +329,23 @@ function makeFakeScutil() {
   };
 }
 
+// 一个"假系统配置目录"：里面放 preferences.plist，供 fs.watch 监听。
+// write 时先写临时文件再 rename，复刻 configd 的原子替换落盘方式。
+function makeFakeSysconfDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hostswitcher-sysconf-'));
+  const plist = path.join(dir, 'preferences.plist');
+  fs.writeFileSync(plist, 'initial');
+  return {
+    dir,
+    plist,
+    touch(text = String(Date.now())) {
+      const tmp = plist + '.tmp';
+      fs.writeFileSync(tmp, text);
+      fs.renameSync(tmp, plist);
+    },
+  };
+}
+
 // 写出 `scutil --proxy` 的等价输出
 function writeSystemProxy(file, opts) {
   const lines = ['<dictionary> {'];
@@ -659,6 +676,72 @@ async function main() {
       eq('关闭后自动断开',
         await waitFor(async () => (await statusUpstream(proxy)).enabled === false), true);
       eq('关闭后日志有变化记录', /系统代理未开启/.test(proxy.output), true);
+    } finally { await proxy.stop(); await upstream.stop(); }
+  }
+
+  console.log('\n== auto 模式：轮询关到很慢，仅靠配置变化事件也能秒级跟随 ==');
+  {
+    // 把兜底轮询拉到 1 小时，任何"跟上变化"都只可能来自 fs.watch / 建连校验
+    const upstream = await startMockUpstream();
+    const fake = makeFakeScutil();
+    const sysconf = makeFakeSysconfDir();
+    const proxy = await startProxy({
+      HOSTSWITCHER_UPSTREAM: 'auto',
+      HOSTSWITCHER_UPSTREAM_REFRESH_MS: String(60 * 60 * 1000),
+      HOSTSWITCHER_SYSCONF_DIR: sysconf.dir,
+      ...fake.env,
+    });
+    try {
+      eq('初始为关闭', (await statusUpstream(proxy)).enabled, false);
+
+      // 模拟 Clash 打开系统代理：改 scutil 读数 + 触发配置目录事件
+      writeSystemProxy(fake.fixture, { socksEnabled: true, socksPort: upstream.port });
+      sysconf.touch();
+      const t0 = Date.now();
+      eq('靠事件在 2s 内串上',
+        await waitFor(async () => (await statusUpstream(proxy)).enabled === true, 2000), true);
+      const onLatency = Date.now() - t0;
+      eq('串上延迟 < 1500ms', onLatency < 1500, true);
+      console.log('     （实测 ' + onLatency + 'ms）');
+
+      // 再关掉：同样不能依赖轮询
+      writeSystemProxy(fake.fixture, { socksEnabled: false });
+      sysconf.touch();
+      const t1 = Date.now();
+      eq('靠事件在 2s 内断开',
+        await waitFor(async () => (await statusUpstream(proxy)).enabled === false, 2000), true);
+      const offLatency = Date.now() - t1;
+      eq('断开延迟 < 1500ms', offLatency < 1500, true);
+      console.log('     （实测 ' + offLatency + 'ms）');
+    } finally { await proxy.stop(); await upstream.stop(); }
+  }
+
+  console.log('\n== auto 模式：配置文件变了但事件没到，建连时也立刻纠正 ==');
+  {
+    const upstream = await startMockUpstream();
+    const fake = makeFakeScutil();
+    const sysconf = makeFakeSysconfDir();
+    const proxy = await startProxy({
+      HOSTSWITCHER_UPSTREAM: 'auto',
+      HOSTSWITCHER_UPSTREAM_REFRESH_MS: String(60 * 60 * 1000),
+      HOSTSWITCHER_SYSCONF_DIR: sysconf.dir,
+      ...fake.env,
+    });
+    try {
+      eq('初始为关闭', (await statusUpstream(proxy)).enabled, false);
+
+      // 只改文件、不产生任何 watch 事件（模拟事件丢失 / 监听不可用）
+      writeSystemProxy(fake.fixture, { socksEnabled: true, socksPort: upstream.port });
+      fs.writeFileSync(sysconf.plist, 'changed-without-event');
+      await new Promise((r) => setTimeout(r, 150)); // 让可能的 watch 事件先过去
+
+      // 此时第一条未命中连接必须直接走对出口，而不是先直连再等下一轮
+      const { sock, rep } = await socks5Connect(proxy.socksPort, 'stale.test', 443);
+      eq('建连成功', rep, 0);
+      sock.write(Buffer.from('s'));
+      await readOnce(sock);
+      sock.destroy();
+      eq('这一条就已经走上游', upstream.log.some((e) => e.host === 'stale.test'), true);
     } finally { await proxy.stop(); await upstream.stop(); }
   }
 

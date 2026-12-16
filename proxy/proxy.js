@@ -16,7 +16,9 @@
  *                            也可以填 auto = 自动跟随 macOS 系统代理（Clash/FlClash 开关系统代理时自动串上/断开）
  *                            填 off = 强制直连；留空 = macOS 上默认 auto，其他平台默认 off
  *   HOSTSWITCHER_UPSTREAM_FALLBACK  上游不可达时的行为：fail（默认，向客户端返回失败）| direct（回退直连）
- *   HOSTSWITCHER_UPSTREAM_REFRESH_MS  auto 模式下重新探测系统代理的间隔，默认 5000ms
+ *   HOSTSWITCHER_UPSTREAM_REFRESH_MS  auto 模式兜底轮询间隔，默认 15000ms
+ *                                     （主路径是监听系统配置变化，改代理后秒级生效）
+ *   HOSTSWITCHER_SYSCONF_DIR  系统代理配置所在目录，默认 /Library/Preferences/SystemConfiguration
  */
 'use strict';
 
@@ -130,13 +132,24 @@ const UPSTREAM_FALLBACK =
 // http/https/socks 三项一起指向它的 mixed-port。所以直接读系统配置就知道该不该串、串到哪，
 // 而且天然跟随用户的开关：Clash 关掉系统代理，这里也会自动退化成直连。
 const AUTO_REFRESH_MS = (() => {
-  const n = parseInt(process.env.HOSTSWITCHER_UPSTREAM_REFRESH_MS || '5000', 10);
-  return Number.isInteger(n) && n >= 50 ? n : 5000;
+  // 轮询已从"唯一检测手段"降级为"兜底保险"：主路径是 fs.watch 监听系统配置变化，
+  // 连接建立时还会按 mtime 做一次即时校验。因此默认间隔可以放宽到 15s，
+  // 既不再靠它保证实时性，也省掉原来每 5s 起一个 scutil 进程的开销。
+  const n = parseInt(process.env.HOSTSWITCHER_UPSTREAM_REFRESH_MS || '15000', 10);
+  return Number.isInteger(n) && n >= 50 ? n : 15000;
 })();
 let autoUpstream = null;       // auto 模式下当前解析出的上游；null = 直连
 let autoLastKey = '__init__';  // 只在探测结果变化时打日志，避免刷屏
 // 最近一次探测的诊断信息，通过 /status 暴露给扩展，便于 popup 提示"为什么没串上"
 let autoProbe = { ok: false, error: '尚未探测', at: 0 };
+
+// 系统代理配置文件的观察点。configd 改代理时重写的是这个 plist，
+// 直接 watch 目录（configd 用 rename 原子替换，监听文件本身会丢 inode）。
+// 允许覆盖：测试需要把"配置文件"指到临时目录，才能确定性地验证事件通道。
+const SYSCONF_DIR = process.env.HOSTSWITCHER_SYSCONF_DIR || '/Library/Preferences/SystemConfiguration';
+const SYSCONF_PLIST = path.join(SYSCONF_DIR, 'preferences.plist');
+let sysconfStamp = null;       // 上次成功探测时的 mtime:size，用于跳过重复探测
+let watchDebounce = null;      // 变化风暴合并（configd 一次操作会连写多个文件）
 
 // scutil 绝对路径兜底：launchd 启动的服务 PATH 只有 /usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin，
 // 不含 /usr/sbin，直接 execFile('scutil') 会 ENOENT，auto 模式会静默退化成直连。
@@ -223,11 +236,65 @@ function refreshAutoUpstream() {
     }
     try {
       autoProbe = { ok: true, error: null, at: Date.now() };
+      sysconfStamp = readSysconfStamp();
       applyAutoUpstream(parseScutilProxy(stdout));
     } catch (e) {
       autoProbe = { ok: false, error: e && e.message ? e.message : String(e), at: Date.now() };
     }
   });
+}
+
+// 读系统配置的 mtime+size。读不到（权限/平台）就返回 null，调用方退化成纯轮询。
+function readSysconfStamp() {
+  try {
+    const st = fs.statSync(SYSCONF_PLIST);
+    return st.mtimeMs + ':' + st.size;
+  } catch (_) {
+    return null;
+  }
+}
+
+// 建立"系统代理一改就立刻重探"的事件通道。
+// 为什么不直接看 watch 的回调内容：configd 落盘是一串 rename/change 风暴，
+// 回调里的 filename 并不可靠，统一按"可能变了"处理，靠去抖 + stamp 去重。
+function startSysconfWatch() {
+  let watcher = null;
+  try {
+    watcher = fs.watch(SYSCONF_DIR, { persistent: false }, (_event, filename) => {
+      const name = filename ? String(filename) : '';
+      // 同目录还有 IPv6/网络状态等噪音文件，只关心代理所在的那份（及其锁文件）
+      if (name && !/^preferences\.plist/.test(name)) return;
+      scheduleAutoRefresh();
+    });
+  } catch (e) {
+    console.log('[proxy] 自动探测：无法监听系统配置变化（' + (e && e.message ? e.message : e) +
+      '），退回 ' + AUTO_REFRESH_MS + 'ms 轮询');
+    return null;
+  }
+  watcher.on('error', (e) => {
+    console.error('[proxy] 自动探测：系统配置监听出错（' + (e && e.message ? e.message : e) +
+      '），后续依赖轮询兜底');
+    try { watcher.close(); } catch (_) {}
+  });
+  return watcher;
+}
+
+// watch 事件合并。configd 一次开关会连写多个文件、并且事件可能早于落盘完成，
+// 所以触发后补两拍：100ms 先探一次（大多数情况已经够），600ms 再确认一次。
+function scheduleAutoRefresh() {
+  if (watchDebounce) clearTimeout(watchDebounce);
+  watchDebounce = setTimeout(() => {
+    watchDebounce = null;
+    refreshAutoUpstream();
+  }, 100);
+  if (watchDebounce.unref) watchDebounce.unref();
+
+  clearTimeout(scheduleAutoRefresh.verify);
+  scheduleAutoRefresh.verify = setTimeout(() => {
+    scheduleAutoRefresh.verify = null;
+    refreshAutoUpstream();
+  }, 600);
+  if (scheduleAutoRefresh.verify.unref) scheduleAutoRefresh.verify.unref();
 }
 
 if (UPSTREAM_MODE === 'auto') {
@@ -240,8 +307,30 @@ if (UPSTREAM_MODE === 'auto') {
     console.log('[proxy] 自动探测：初始读取系统代理失败（' + (e && e.message ? e.message : e) +
       '），暂时按直连处理');
   }
+  sysconfStamp = readSysconfStamp();
+  // 主路径：系统配置一变就重探（Clash 开关系统代理是秒级可见的）
+  startSysconfWatch();
+  // 兜底：watch 不可用、或被系统事件遗漏时，仍按长间隔轮询
   const autoTimer = setInterval(refreshAutoUpstream, AUTO_REFRESH_MS);
   if (autoTimer.unref) autoTimer.unref();
+}
+
+// 建连时的即时校验：即便 watch 和轮询都没来得及跑，也保证"第一条连接"就用对出口。
+// 平时只 stat 一次（微秒级，stamp 没变就直接用缓存）；只有 stamp 变了才同步探一次，
+// 实测 scutil --proxy 约 8ms，且这个分支只在"刚切完系统代理"时才会走到。
+function ensureAutoUpstreamFresh() {
+  if (UPSTREAM_MODE !== 'auto') return;
+  const stamp = readSysconfStamp();
+  if (stamp === null || stamp === sysconfStamp) return;
+  sysconfStamp = stamp;
+  try {
+    applyAutoUpstream(parseScutilProxy(execFileSync(SCUTIL_BIN, ['--proxy'], {
+      timeout: 1000, encoding: 'utf8',
+    })));
+    autoProbe = { ok: true, error: null, at: Date.now() };
+  } catch (e) {
+    autoProbe = { ok: false, error: e && (e.code || e.message) ? (e.code || e.message) : String(e), at: Date.now() };
+  }
 }
 
 function currentUpstream() {
@@ -641,6 +730,8 @@ const socksServer = net.createServer((client) => {
 
       // 命中规则 → 直连改写后的目标（内网/测试环境必须直连，不能又被上游代理一次）
       // 未命中 + 有可用上游 → 交给上游（如 Clash）继续处理；否则保持原行为直连
+      // 建连前补一次 mtime 校验：刚切完系统代理就打开网页时，不必等 watch/轮询
+      ensureAutoUpstreamFresh();
       const up = currentUpstream();
       const viaUpstream = !rule && !!up;
 

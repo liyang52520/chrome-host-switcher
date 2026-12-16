@@ -202,7 +202,7 @@ Chrome 的 SOCKS5 代理指向 `127.0.0.1:1080`（扩展自动配置），代理
 |---|---|---|
 | `HOSTSWITCHER_UPSTREAM` | macOS `auto` / 其他 `off` | 未命中流量的出口，见[出口模式](#出口模式) |
 | `HOSTSWITCHER_UPSTREAM_FALLBACK` | `fail` | 上游不可达时 `fail` 报错 / `direct` 回退直连 |
-| `HOSTSWITCHER_UPSTREAM_REFRESH_MS` | `5000` | `auto` 模式重新探测系统代理的间隔 |
+| `HOSTSWITCHER_UPSTREAM_REFRESH_MS` | `15000` | `auto` 模式**兜底轮询**间隔；主路径是监听系统配置变化，改代理后约 150ms 生效 |
 | `HOSTSWITCHER_SCUTIL` | `/usr/sbin/scutil` | 读取系统代理用的命令（测试可注入假 scutil） |
 | `HOSTSWITCHER_SOCKS_PORT` | `1080` | SOCKS5 监听端口 |
 | `HOSTSWITCHER_ADMIN_PORT` | `1081` | 管理 HTTP 接口端口 |

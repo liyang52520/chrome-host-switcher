@@ -70,7 +70,7 @@ HOSTSWITCHER_UPSTREAM=off ./start-proxy.sh
 
 ### auto mode
 
-Reads the macOS system proxy config via `scutil --proxy` (startup: `execFileSync`; afterwards: non-blocking `execFile` on a timer, default 5000ms / `HOSTSWITCHER_UPSTREAM_REFRESH_MS`). Clash/FlClash set http/https/socks together when their system proxy is enabled, so `SOCKSEnable/SOCKSProxy/SOCKSPort` is the source of truth; an HTTP-only system proxy is used as an HTTP CONNECT upstream.
+Reads the macOS system proxy config via `scutil --proxy`. Detection is **event-driven**, not poll-driven: `fs.watch` on `/Library/Preferences/SystemConfiguration` (configd rewrites `preferences.plist` on every proxy change) triggers a re-probe, debounced ~100ms with a 600ms confirmation pass, so a Clash toggle is picked up in ~150ms. Two fallbacks cover missed events: an mtime+size stamp checked on each new SOCKS5 CONNECT (re-probes synchronously only when the stamp changed), and a slow timer (`HOSTSWITCHER_UPSTREAM_REFRESH_MS`, default 15000ms, minimum 50). Startup still probes synchronously via `execFileSync`. Clash/FlClash set http/https/socks together when their system proxy is enabled, so `SOCKSEnable/SOCKSProxy/SOCKSPort` is the source of truth; an HTTP-only system proxy is used as an HTTP CONNECT upstream.
 
 - `scutil` is invoked via absolute path (`/usr/sbin/scutil`, override with `HOSTSWITCHER_SCUTIL`). A bare `scutil` lookup fails with ENOENT under launchd, whose PATH lacks `/usr/sbin` — that silently degraded auto mode to direct.
 - Detection result changes are logged; unchanged results are not (avoids log spam)
@@ -128,7 +128,8 @@ cd proxy && ./install-launchd.sh
 - `HOSTSWITCHER_DATA_DIR` — Data directory for `rules.json` (default: `~/.hostswitcher`). Used by tests to avoid touching the real state.
 - `HOSTSWITCHER_UPSTREAM` — Upstream for unmatched traffic: `socks5://[user:pass@]host:port`, `http://[user:pass@]host:port` (HTTP CONNECT), `auto` (follow the macOS system proxy), or `off` (force direct). **Unset on macOS = `auto`**; unset elsewhere = `off`. An invalid scheme/port makes the proxy exit with a config error at startup.
 - `HOSTSWITCHER_UPSTREAM_FALLBACK` — `fail` (default) returns a SOCKS5 error when the upstream is unreachable; `direct` falls back to a direct connection.
-- `HOSTSWITCHER_UPSTREAM_REFRESH_MS` — `auto` mode re-detection interval (default: 5000, minimum 50).
+- `HOSTSWITCHER_UPSTREAM_REFRESH_MS` — `auto` mode **fallback** re-detection interval (default: 15000, minimum 50). The primary path is the `fs.watch` event channel, so raising this does not slow down detection.
+- `HOSTSWITCHER_SYSCONF_DIR` — Directory watched for system-proxy changes (default `/Library/Preferences/SystemConfiguration`). Tests point this at a temp dir to exercise the event channel deterministically.
 - `HOSTSWITCHER_SCUTIL` — Path to the `scutil` binary used by `auto` mode (default `/usr/sbin/scutil`). Tests inject a fake one here.
 
 ## Persistence & Auth
