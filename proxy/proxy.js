@@ -11,8 +11,7 @@
  *   HOSTSWITCHER_SOCKS_PORT  默认 1080
  *   HOSTSWITCHER_ADMIN_PORT  默认 1081
  *   HOSTSWITCHER_ADMIN_BODY_LIMIT  管理 POST body 字节数上限，默认 100MB
- *   HOSTSWITCHER_TOKEN       管理 API 鉴权 token；未设置时自动生成并写入 ~/.hostswitcher/token
- *   HOSTSWITCHER_DATA_DIR    数据目录（rules.json / token），默认 ~/.hostswitcher
+ *   HOSTSWITCHER_DATA_DIR    数据目录（rules.json），默认 ~/.hostswitcher
  *   HOSTSWITCHER_UPSTREAM    上游代理，形如 socks5://[user:pass@]host:port 或 http://[user:pass@]host:port
  *                            也可以填 auto = 自动跟随 macOS 系统代理（Clash/FlClash 开关系统代理时自动串上/断开）
  *                            填 off = 强制直连；留空 = macOS 上默认 auto，其他平台默认 off
@@ -26,7 +25,6 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const crypto = require('crypto');
 const { execFile, execFileSync } = require('child_process');
 
 const SOCKS_PORT = parseInt(process.env.HOSTSWITCHER_SOCKS_PORT || '1080', 10);
@@ -37,7 +35,6 @@ const DATA_DIR = process.env.HOSTSWITCHER_DATA_DIR
   ? path.resolve(process.env.HOSTSWITCHER_DATA_DIR)
   : path.join(os.homedir(), '.hostswitcher');
 const RULES_FILE = path.join(DATA_DIR, 'rules.json');
-const TOKEN_FILE = path.join(DATA_DIR, 'token');
 
 // ---- 上游代理（可选）----
 // 未命中规则的流量可以交给另一个本地 SOCKS5（如 Clash 的 mixed-port）继续处理。
@@ -280,50 +277,10 @@ function saveRulesToDisk(version, rulesArr) {
   }
 }
 
-function loadOrCreateToken() {
-  // 优先环境变量
-  if (process.env.HOSTSWITCHER_TOKEN) return process.env.HOSTSWITCHER_TOKEN;
-  // 从文件加载
-  try {
-    const t = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
-    if (t) return t;
-  } catch (_) {}
-  // 生成新 token（32 字节随机 hex = 64 字符）
-  const newToken = crypto.randomBytes(32).toString('hex');
-  try {
-    fs.writeFileSync(TOKEN_FILE, newToken, { mode: 0o600 });
-    console.log('[proxy] Generated auth token -> ' + TOKEN_FILE);
-    console.log('[proxy] Token preview: ' + newToken.slice(0, 8) + '... (full token in file, copy with: cat ~/.hostswitcher/token | pbcopy)');
-  } catch (e) {
-    console.error('[proxy] Failed to write token file: ' + (e.message || e));
-    return ''; // 鉴权关闭（不安全），但允许启动
-  }
-  return newToken;
-}
-
 ensureDataDir();
 const initialState = loadRulesFromDisk();
 let rules = initialState.rules;
 let rulesVersion = initialState.version;
-const AUTH_TOKEN = loadOrCreateToken();
-
-// 常量时间比较，防时序攻击
-function checkAuth(req) {
-  if (!AUTH_TOKEN) return true; // 未配置 token 时鉴权关闭
-  const h = req.headers.authorization || '';
-  const m = /^Bearer\s+(.+)$/i.exec(h);
-  if (!m) return false;
-  const a = Buffer.from(m[1].trim());
-  const b = Buffer.from(AUTH_TOKEN);
-  if (a.length !== b.length) return false;
-  try { return crypto.timingSafeEqual(a, b); } catch (_) { return false; }
-}
-
-function unauthorized(res) {
-  res.writeHead(401, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
-}
-
 
 function findRule(host, port) {
   for (let i = 0; i < rules.length; i++) {
@@ -800,7 +757,7 @@ const adminServer = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     res.setHeader('Access-Control-Allow-Credentials', 'false');
   }
   // 没有 Origin 头的请求（curl、扩展 service worker 直接 fetch 不带 Origin）
@@ -820,7 +777,6 @@ const adminServer = http.createServer((req, res) => {
       rulesCount: rules.length,
       rulesVersion,
       socksPort: SOCKS_PORT,
-      authRequired: !!AUTH_TOKEN,
       upstream: up
         ? {
           enabled: true, mode: UPSTREAM_MODE, scheme: up.scheme || 'socks5',
@@ -833,10 +789,9 @@ const adminServer = http.createServer((req, res) => {
     return;
   }
 
-  // /rules（GET 读取、POST 写入）需要鉴权，防止本机恶意进程窃取/篡改规则
+  // /rules（GET 读取、POST 写入）不鉴权：只监听 127.0.0.1，供本机扩展使用。
+  // 这个工具只在本地用，加 token 只会徒增配置负担，故不做鉴权。
   if (req.url === '/rules') {
-    if (!checkAuth(req)) { unauthorized(res); return; }
-
     if (req.method === 'GET') {
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ version: rulesVersion, rules }));

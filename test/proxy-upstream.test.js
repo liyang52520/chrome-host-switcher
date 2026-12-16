@@ -11,8 +11,6 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const PROXY_JS = path.join(__dirname, '..', 'proxy', 'proxy.js');
-const TOKEN = 'test-token';
-
 let pass = 0, fail = 0;
 function eq(label, got, want) {
   const ok = JSON.stringify(got) === JSON.stringify(want);
@@ -190,7 +188,6 @@ async function startProxy(extraEnv = {}) {
   Object.assign(env, {
     HOSTSWITCHER_SOCKS_PORT: String(socksPort),
     HOSTSWITCHER_ADMIN_PORT: String(adminPort),
-    HOSTSWITCHER_TOKEN: TOKEN,
     HOSTSWITCHER_DATA_DIR: dataDir,
   }, extraEnv);
 
@@ -227,7 +224,6 @@ async function startProxy(extraEnv = {}) {
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),
-          Authorization: 'Bearer ' + TOKEN,
         },
       }, (res) => {
         let body = '';

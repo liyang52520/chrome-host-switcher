@@ -20,19 +20,18 @@ const ADMIN_URL = 'http://127.0.0.1:1081';
 const GROUPS_KEY = 'hostSwitcherGroups';
 const GLOBAL_KEY = 'hostSwitcherGlobalEnabled';
 const AUTO_DISABLED_KEY = 'hostSwitcherAutoDisabled'; // 标记代理是否被自动关闭（非用户主动操作）
-const TOKEN_KEY = 'hostSwitcherToken'; // 代理 admin API 鉴权 token
+const LEGACY_TOKEN_KEY = 'hostSwitcherToken'; // v2 旧 key：管理接口已取消鉴权，安装/更新时清理
 const LEGACY_KEY = 'hostSwitcherRules'; // v1 旧 key，install/update 时一次性清理
 
 const DEFAULT_GROUPS = []; // 首次安装从空开始，用户点 + 新建组
 
 async function load() {
   // 注意：LEGACY_KEY 的清理放在 onInstalled 里，不在 load 里（避免每次消息都跑一次 storage roundtrip）
-  const data = await chrome.storage.local.get([GROUPS_KEY, GLOBAL_KEY, AUTO_DISABLED_KEY, TOKEN_KEY]);
+  const data = await chrome.storage.local.get([GROUPS_KEY, GLOBAL_KEY, AUTO_DISABLED_KEY]);
   return {
     groups: Array.isArray(data[GROUPS_KEY]) ? data[GROUPS_KEY] : DEFAULT_GROUPS,
     globalEnabled: data[GLOBAL_KEY] === true,
     autoDisabled: data[AUTO_DISABLED_KEY] === true,
-    token: typeof data[TOKEN_KEY] === 'string' ? data[TOKEN_KEY] : '',
   };
 }
 
@@ -55,19 +54,13 @@ let rulesVersion = 0;
 
 async function pushRules(rules) {
   try {
-    const { token } = await load();
-    const headers = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = 'Bearer ' + token;
     // 递增版本号，代理会持久化该版本号；启动时若版本不匹配会触发重推
     const version = ++rulesVersion;
     const res = await fetch(ADMIN_URL + '/rules', {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ version, rules: Array.isArray(rules) ? rules : [] }),
     });
-    if (res.status === 401) {
-      return { ok: false, error: 'unauthorized', needsToken: true };
-    }
     return await res.json();
   } catch (e) {
     return { ok: false, error: e && e.message ? e.message : String(e) };
@@ -76,7 +69,6 @@ async function pushRules(rules) {
 
 async function fetchStatus() {
   try {
-    // /status 公开（不暴露规则内容），无需 token
     const res = await fetch(ADMIN_URL + '/status');
     return await res.json();
   } catch (e) {
@@ -176,19 +168,15 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     try {
-      const { groups, globalEnabled, autoDisabled, token } = await load();
+      const { groups, globalEnabled, autoDisabled } = await load();
       switch (msg && msg.type) {
         case 'save': {
           // 只保存组数据；globalEnabled 由 setEnabled / healthCheck 管理
           await chrome.storage.local.set({
             [GROUPS_KEY]: msg.groups,
           });
-          const pushResult = await pushRules(msg.compiledRules || []);
-          // token 错误：规则已存 storage 但未推送到代理，返回特定错误让 popup 提示
-          if (pushResult && pushResult.ok === false && pushResult.needsToken) {
-            sendResponse({ ok: false, error: 'unauthorized' });
-            break;
-          }
+          // 推送失败不阻塞保存：规则已落 storage，代理恢复后 healthCheck 会重推
+          await pushRules(msg.compiledRules || []);
           // 如果 popup 认为代理已启用且代理实际在运行 → 确保 Chrome 代理设置已启用
           // 如果 popup 认为已启用但代理未运行 → 仅报告错误，不修改 globalEnabled（由 healthCheck 管理）
           if (msg.globalEnabled) {
@@ -215,13 +203,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               const r = await setProxyEnabled(false);
               if (r && r.ok) {
                 await chrome.storage.local.set({ [GLOBAL_KEY]: false, [AUTO_DISABLED_KEY]: true });
-                sendResponse({ groups, globalEnabled: false, autoDisabled: true, status, tokenConfigured: !!token });
+                sendResponse({ groups, globalEnabled: false, autoDisabled: true, status });
               } else {
                 // 清理失败时保留原状态，下次 getState / healthCheck 继续重试
-                sendResponse({ groups, globalEnabled, autoDisabled, status, tokenConfigured: !!token });
+                sendResponse({ groups, globalEnabled, autoDisabled, status });
               }
             } else {
-              sendResponse({ groups, globalEnabled, autoDisabled, status, tokenConfigured: !!token });
+              sendResponse({ groups, globalEnabled, autoDisabled, status });
             }
           } else {
             // 代理正常运行
@@ -229,9 +217,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               // 从自动关闭中恢复 → 自动重新启用
               await setProxyEnabled(true);
               await chrome.storage.local.set({ [GLOBAL_KEY]: true, [AUTO_DISABLED_KEY]: false });
-              sendResponse({ groups, globalEnabled: true, autoDisabled: false, status, tokenConfigured: !!token });
+              sendResponse({ groups, globalEnabled: true, autoDisabled: false, status });
             } else {
-              sendResponse({ groups, globalEnabled, autoDisabled, status, tokenConfigured: !!token });
+              sendResponse({ groups, globalEnabled, autoDisabled, status });
             }
           }
           break;
@@ -251,17 +239,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               sendResponse({ ok: false, error: 'proxyNotRunning' });
               break;
             }
-            // 代理要求鉴权但扩展未配置 token：规则无法推送，拒绝启用代理。
-            // 否则会出现「Chrome 代理设置已启用但规则为空」的中间状态：流量走了代理但全部透明转发。
-            if (status.authRequired) {
-              const { token } = await load();
-              if (!token) {
-                await chrome.storage.local.set({ [GLOBAL_KEY]: false, [AUTO_DISABLED_KEY]: true });
-                await setProxyEnabled(false);
-                sendResponse({ ok: false, error: 'tokenNotConfigured' });
-                break;
-              }
-            }
             await chrome.storage.local.set({ [GLOBAL_KEY]: true, [AUTO_DISABLED_KEY]: false });
             await setProxyEnabled(true);
             startHealthChecks();
@@ -271,44 +248,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             await setProxyEnabled(false);
           }
           sendResponse({ ok: true });
-          break;
-        }
-        case 'setToken': {
-          // 保存或清除 admin API token；保存后立即重推规则验证鉴权
-          // token 由 crypto.randomBytes(32).toString('hex') 生成，必然是 64 位 hex。
-          // 用户从终端日志复制时可能误带省略号/CJK/空白，这里过滤非 hex 字符自愈。
-          let newToken = typeof msg.token === 'string' ? msg.token.trim() : '';
-          if (newToken) {
-            newToken = newToken.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-            if (!newToken) {
-              sendResponse({ ok: false, error: 'tokenInvalid' });
-              break;
-            }
-          }
-          await chrome.storage.local.set({ [TOKEN_KEY]: newToken });
-          if (newToken) {
-            // 重置版本号，强制下次 pushRules 重新计算版本
-            rulesVersion = 0;
-            const { groups: g } = await load();
-            const { rules } = compileActiveRules(g);
-            const r = await pushRules(rules);
-            sendResponse(r && r.ok ? { ok: true } : { ok: false, error: (r && r.error) || 'pushFailed' });
-          } else {
-            // 清除 token：若代理仍要求鉴权且当前已启用，必须同步禁用代理。
-            // 否则扩展无法再推送规则，陷入「流量走代理但规则为空」的中间状态。
-            const { globalEnabled } = await load();
-            if (globalEnabled) {
-              const status = await fetchStatus();
-              if (status.running && status.authRequired) {
-                await chrome.storage.local.set({ [GLOBAL_KEY]: false, [AUTO_DISABLED_KEY]: true });
-                await setProxyEnabled(false);
-                lastProxyRunning = false;
-                recoveredPulses = 0;
-                if (healthTimer) { clearTimeout(healthTimer); healthTimer = null; }
-              }
-            }
-            sendResponse({ ok: true });
-          }
           break;
         }
         default: {
@@ -338,8 +277,8 @@ async function pushActiveRulesWithRetry() {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  // 一次性迁移：清理 v1 留下的 key
-  try { await chrome.storage.local.remove(LEGACY_KEY); } catch (_) {}
+  // 一次性迁移：清理 v1 留下的 key，以及已废弃的 token 配置
+  try { await chrome.storage.local.remove([LEGACY_KEY, LEGACY_TOKEN_KEY]); } catch (_) {}
   // 创建定期健康检查（30s 最小间隔），持久化、跨浏览器重启
   chrome.alarms.create('proxyHealthCheck', { periodInMinutes: 0.5 });
   const { groups, globalEnabled } = await load();
