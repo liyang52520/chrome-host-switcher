@@ -77,12 +77,6 @@ code {
   flex-direction: column;
   gap: 6px;
 }
-.io-actions {
-  display: flex;
-  gap: 6px;
-}
-.io-actions .btn { flex: 1; }
-.io-actions .icon-btn { flex: none; width: 32px; }
 .group-item {
   display: flex;
   align-items: center;
@@ -106,19 +100,6 @@ code {
   border-radius: 3px;
 }
 .group-item .group-name:hover { background: rgba(0,0,0,.04); }
-.group-item .group-count {
-  font-size: 11px;
-  color: #888;
-  background: #fff;
-  border: 1px solid #e0e2e6;
-  border-radius: 10px;
-  padding: 0 7px;
-  min-width: 20px;
-  text-align: center;
-  flex: none;
-}
-.group-item.active .group-count { border-color: #93c5fd; color: #1d4ed8; }
-.group-item.off .group-count { color: #bbb; }
 .group-del {
   border: none;
   background: transparent;
@@ -178,25 +159,108 @@ code {
   cursor: not-allowed;
 }
 
-#groupContent {
+/* ---- 编辑器：textarea + 高亮 overlay ---- */
+/* 高亮层与 textarea 必须使用完全相同的字体/内边距/边框/换行规则，
+   否则光标和文字会与彩色文字错位。
+   编辑器不再套外框：直接贴着左侧菜单，背景与 .editor 一致。 */
+.editor-wrap {
+  position: relative;
+  display: flex;
   flex: 1;
-  margin: 0 14px;
-  padding: 10px 12px;
-  font: 12.5px/1.55 "SF Mono", Menlo, Consolas, monospace;
-  border: 1px solid #d1d5db;
-  border-radius: 6px;
-  resize: vertical;
+  margin: 0;
   min-height: 240px;
-  background: #fdfdfd;
-  color: #1a1a1a;
-  tab-size: 2;
+  background: transparent;
+  overflow: hidden;
 }
-#groupContent:focus { outline: none; border-color: #3b82f6; box-shadow: 0 0 0 2px rgba(59,130,246,.15); }
+
+/* 行号栏：与 textarea 共用同一套行高与盒模型，逐行对齐。
+   不加底色/分隔线：靠更小的字号和浅色文字做视觉区分，避免抢走正文注意力。 */
+.editor-gutter {
+  flex: none;
+  padding: 10px 6px 10px 12px;
+  border: none;
+  font: 11px/19.375px "SF Mono", Menlo, Consolas, monospace;
+  color: #c2c8d0;
+  text-align: right;
+  white-space: pre;
+  user-select: none;
+  overflow: hidden;
+  background: transparent;
+}
+/* 行高必须显式等于正文行高（12.5px × 1.55 = 19.375px），
+   否则字号变小会让行号行高塌陷，与正文逐行错位。
+   用 flex 垂直居中，让 11px 的数字落在 19.375px 行的正中，
+   避免小字号受字体上下伸部影响而整体上浮。 */
+.editor-gutter .gutter-line {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: 19.375px;
+}
+
+/* 右侧文本区：高亮层与 textarea 重叠堆叠 */
+.editor-stack {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+/* 两层共用的排版参数，集中一处避免漂移 */
+#groupContent,
+.editor-highlight {
+  font: 12.5px/1.55 "SF Mono", Menlo, Consolas, monospace;
+  padding: 11px 12px;
+  border: none;
+  border-radius: 0;
+  tab-size: 2;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: break-word;
+}
+
+/* 高亮层：在 textarea 底下，只上色不接收事件 */
+.editor-highlight {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: #1a1a1a;
+  overflow: auto;
+  pointer-events: none;
+  z-index: 0;
+}
+
+#groupContent {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  margin: 0;
+  resize: none;
+  min-height: 240px;
+  border: none;
+  background: transparent;
+  color: transparent;
+  caret-color: #1a1a1a;
+  overflow: auto;
+}
+/* 占位符需要可见颜色（textarea 文字本身是透明的） */
+#groupContent::placeholder { color: #b0b4b9; opacity: 1; }
+/* 聚焦时不再加蓝框/光晕：输入过程中整框高亮太干扰，边框保持常态 */
+#groupContent:focus { outline: none; }
+
+/* ---- 语法着色（参考常见编辑器配色）---- */
+.editor-highlight .hl-ip { color: #1a73e8; font-weight: 600; }      /* 目标 IP */
+.editor-highlight .hl-host { color: #1a1a1a; }                     /* 域名（保持正文黑色） */
+.editor-highlight .hl-port { color: #953800; }                     /* :端口 */
+.editor-highlight .hl-comment { color: #8b949e; font-style: italic; }
+.editor-highlight .hl-error { color: #b91c1c; text-decoration: underline wavy #e0a0a0; }
 
 .editor-foot {
   display: flex;
   align-items: center;
-  padding: 8px 14px 10px;
+  padding: 8px 10px 10px;
   gap: 12px;
   min-height: 28px;
 }
@@ -223,7 +287,6 @@ code {
 .btn:active { background: #e5e7eb; }
 .btn.block { width: 100%; }
 .btn.small { padding: 4px 8px; font-size: 11.5px; }
-.icon-btn { text-align: center; font-size: 14px; line-height: 1; padding: 4px 0; }
 .groups .btn.block { background: #fff; }
 .groups .btn.block:hover { background: #e8eaed; }
 
@@ -262,58 +325,3 @@ code {
 /* ---- Parse info: 规则冲突警告 ---- */
 .parse-info.conflict { color: #b45309; }
 .parse-info.conflict::before { content: '\26a0 '; }
-
-/* ---- Settings overlay ---- */
-.settings-overlay {
-  position: fixed;
-  top: 0; left: 0; right: 0; bottom: 0;
-  background: rgba(0,0,0,.35);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-}
-.settings-card {
-  background: #fff;
-  border-radius: 8px;
-  width: 460px;
-  max-width: calc(100% - 32px);
-  box-shadow: 0 8px 32px rgba(0,0,0,.18);
-  overflow: hidden;
-}
-.settings-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 16px;
-  border-bottom: 1px solid #e6e8eb;
-}
-.settings-header h2 { margin: 0; font-size: 14px; font-weight: 600; }
-.settings-body { padding: 16px; }
-.settings-label {
-  display: block;
-  font-size: 12px;
-  font-weight: 600;
-  color: #374151;
-  margin-bottom: 6px;
-}
-.settings-body input[type="password"],
-.settings-body input[type="text"] {
-  width: 100%;
-  padding: 6px 8px;
-  border: 1px solid #d1d5db;
-  border-radius: 4px;
-  font: 12.5px/1.4 "SF Mono", Menlo, Consolas, monospace;
-  outline: none;
-}
-.settings-body input:focus { border-color: #3b82f6; box-shadow: 0 0 0 2px rgba(59,130,246,.15); }
-.settings-hint {
-  font-size: 11.5px;
-  color: #888;
-  margin: 8px 0 14px;
-  line-height: 1.5;
-}
-.settings-actions { display: flex; gap: 8px; margin-bottom: 8px; }
-.token-status { font-size: 11.5px; min-height: 16px; }
-.token-status.ok { color: #047857; }
-.token-status.err { color: #b91c1c; }

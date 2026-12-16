@@ -1,7 +1,10 @@
 // parser.test.js - 直接测试 parser.js 的纯函数，无需 vm 沙箱或 DOM mock
 'use strict';
 
-const { parseBatchText, parseBatchLine, compileActiveRules } = require('../extension/lib/parser');
+const {
+  parseBatchText, parseBatchLine, compileActiveRules,
+  highlightHostsLine, highlightHostsText, visibleLineCount,
+} = require('../extension/lib/parser');
 
 let pass = 0, fail = 0;
 function eq(label, got, want) {
@@ -153,6 +156,102 @@ const dupGroups = [
 const dupCompiled = compileActiveRules(dupGroups);
 eq('dedup: same matchHost no port → 1 rule', dupCompiled.rules.length, 1);
 eq('dedup: first wins', dupCompiled.rules[0].targetHost, '10.0.0.1');
+
+// ---- 语法高亮 ----
+// 关键不变量：去掉 span 标签、反转义后，必须与原始行逐字相同（否则 overlay 与 textarea 错位）
+function stripHtml(html) {
+  return html
+    .replace(/<[^>]*>/g, '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+console.log('\n== highlightHostsLine ==');
+eq('hl blank', highlightHostsLine('', 1), { kind: 'blank', html: '' });
+eq('hl whitespace-only', highlightHostsLine('   ', 1), { kind: 'blank', html: '' });
+eq('hl comment kind', highlightHostsLine('# ECloud 测试域', 1).kind, 'comment');
+eq('hl comment text preserved', stripHtml(highlightHostsLine('# ECloud 测试域', 1).html), '# ECloud 测试域');
+eq('hl comment has class', /class="hl-comment"/.test(highlightHostsLine('// hi', 1).html), true);
+
+const hlRule = highlightHostsLine('10.253.68.143:31015  ecloud.10086.cn:31015', 1);
+eq('hl rule kind', hlRule.kind, 'rule');
+eq('hl rule roundtrip', stripHtml(hlRule.html), '10.253.68.143:31015  ecloud.10086.cn:31015');
+eq('hl ip class', /class="hl-ip">10\.253\.68\.143</.test(hlRule.html), true);
+eq('hl port class', /class="hl-port">:31015</.test(hlRule.html), true);
+eq('hl host class', /class="hl-host">ecloud\.10086\.cn</.test(hlRule.html), true);
+
+// 缩进与列间空白必须原样保留
+const hlIndent = highlightHostsLine('   10.0.0.5    api.example.com   ', 1);
+eq('hl indent roundtrip', stripHtml(hlIndent.html), '   10.0.0.5    api.example.com   ');
+eq('hl indent leading spaces kept', /^   <span/.test(hlIndent.html), true);
+eq('hl indent trailing spaces kept', /   $/.test(hlIndent.html), true);
+
+// 域名当目标时不该标成 IP
+eq('hl host target not ip', /class="hl-host">localhost</.test(
+  highlightHostsLine('localhost  api.example.com', 1).html), true);
+eq('hl host target roundtrip', stripHtml(highlightHostsLine('localhost  api.example.com', 1).html), 'localhost  api.example.com');
+
+// 无端口规则
+const hlNoPort = highlightHostsLine('10.253.21.181  console-wuxi-1.cmecloud.cn', 1);
+eq('hl no-port roundtrip', stripHtml(hlNoPort.html), '10.253.21.181  console-wuxi-1.cmecloud.cn');
+eq('hl no-port has no port span', /hl-port/.test(hlNoPort.html), false);
+
+// 错误行整体标红，文字仍完整
+const hlErr = highlightHostsLine('10.0.0.1', 3);
+eq('hl error kind', hlErr.kind, 'error');
+eq('hl error roundtrip', stripHtml(hlErr.html), '10.0.0.1');
+eq('hl error class', /class="hl-error"/.test(hlErr.html), true);
+
+// HTML 特殊字符必须转义，不能被当成标签
+const hlEsc = highlightHostsLine('# <script>&"\'' + ' ', 1);
+eq('hl escapes markup', hlEsc.html.indexOf('<script>'), -1);
+eq('hl escapes roundtrip', stripHtml(hlEsc.html), '# <script>&"\' ');
+
+console.log('\n== highlightHostsText ==');
+const multi = '10.253.68.143 ecloud.10086.cn\n# note\n\n10.253.41.3 eos-guangzhou-1.cmecloud.cn';
+const multiHtml = highlightHostsText(multi);
+eq('hl text line count', multiHtml.split('\n').length, 4);
+eq('hl text roundtrip', stripHtml(multiHtml), multi);
+eq('hl text empty', highlightHostsText(''), '');
+eq('hl text null safe', highlightHostsText(null), '');
+// 每行独立着色：第 2 行是注释，第 4 行是规则
+eq('hl text mixed kinds', [
+  /hl-ip/.test(multiHtml.split('\n')[0]),
+  /hl-comment/.test(multiHtml.split('\n')[1]),
+  multiHtml.split('\n')[2],
+  /hl-ip/.test(multiHtml.split('\n')[3]),
+], [true, true, '', true]);
+
+console.log('\n== visibleLineCount（行号只到最后一行有文字的行）==');
+eq('vlc empty text → 1', visibleLineCount(''), 1);
+eq('vlc null → 1', visibleLineCount(null), 1);
+eq('vlc whitespace only → 1', visibleLineCount('   \n\t\n  '), 1);
+eq('vlc single line', visibleLineCount('10.0.0.1 a.test'), 1);
+eq('vlc two lines', visibleLineCount('10.0.0.1 a.test\n10.0.0.2 b.test'), 2);
+eq('vlc trailing blank ignored', visibleLineCount('a\nb\n\n\n'), 2);
+eq('vlc trailing whitespace line ignored', visibleLineCount('a\nb\n   \n'), 2);
+eq('vlc blank in middle counted', visibleLineCount('a\n\nb'), 3);
+eq('vlc trailing blank then text', visibleLineCount('a\n\nb\n\n'), 3);
+eq('vlc CRLF handled', visibleLineCount('a\r\nb\r\n'), 2);
+eq('vlc comment counts as text', visibleLineCount('a\n# note\n\n'), 2);
+// 用户示例：13 行内容 + 末尾光标所在空行，应显示 13
+const sample13 = [
+  '# ECloud 测试域',
+  '10.253.68.143 ecloud.10086.cn',
+  '10.253.68.143 console.ecloud.10086.cn',
+  '10.253.41.3 ecloud.eos-guangzhou-1.cmecloud.cn',
+  '10.253.41.3 eos-guangzhou-1.cmecloud.cn',
+  '10.253.41.3 cmecloud.eos-guangzhou-1.cmecloud.cn',
+  '10.253.21.181  console-wuxi-1.cmecloud.cn',
+  '10.253.141.181  console-suzhou-1.cmecloud.cn',
+  '', '',
+  '10.253.21.183  api-wuxi-1.cmecloud.cn',
+  '10.253.80.183  console-kunming-2.cmecloud.cn',
+  '10.253.21.183  acm.evn.com',
+].join('\n');
+eq('vlc sample with mid blanks → 13', visibleLineCount(sample13), 13);
+eq('vlc sample + trailing newline → 13', visibleLineCount(sample13 + '\n'), 13);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

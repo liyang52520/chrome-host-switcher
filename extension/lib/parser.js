@@ -119,11 +119,103 @@
     return parseBatchText(content || '').rules.length;
   }
 
+  // ---- 语法高亮（给 textarea 上方的 overlay 用）----
+  // 原则：输出 HTML 的**可见字符必须与原行逐字一致**，否则 overlay 会和 textarea 错位。
+  // 因此这里只做「转义 + 包 span」，绝不重排空白。
+
+  function escapeHtmlText(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
+
+  function isIPv4Text(s) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+    if (!m) return false;
+    for (let i = 1; i <= 4; i++) {
+      const v = parseInt(m[i], 10);
+      if (v < 0 || v > 255) return false;
+      if (m[i].length > 1 && m[i].charAt(0) === '0') return false;
+    }
+    return true;
+  }
+
+  // 把 host[:port] 拆成两段（端口连冒号一起保留原字符）
+  function splitHostPortText(token) {
+    const idx = token.lastIndexOf(':');
+    if (idx <= 0) return { host: token, port: '' };
+    return { host: token.slice(0, idx), port: token.slice(idx) };
+  }
+
+  function span(cls, text) {
+    if (!text) return '';
+    return '<span class="' + cls + '">' + escapeHtmlText(text) + '</span>';
+  }
+
+  // 单行高亮，返回 { kind: 'blank'|'comment'|'rule'|'error', html }
+  function highlightHostsLine(rawLine, lineNo) {
+    const raw = String(rawLine == null ? '' : rawLine);
+    if (!raw.trim()) return { kind: 'blank', html: '' };
+
+    const parsed = parseBatchLine(raw, lineNo);
+    if (parsed.kind === 'comment') {
+      return { kind: 'comment', html: span('hl-comment', raw) };
+    }
+    if (parsed.kind === 'error') {
+      return {
+        kind: 'error',
+        html: '<span class="hl-error" title="' + escapeHtmlText(parsed.message) + '">' +
+          escapeHtmlText(raw) + '</span>',
+      };
+    }
+    // 规则行：保留原始空白与分隔符，只给两列着色
+    const m = /^(\s*)(\S+)(\s+)(\S+)(\s*)$/.exec(raw);
+    if (!m) {
+      // 理论上 parseBatchLine 已通过就不会走到这里，兜底按普通文本渲染
+      return { kind: 'rule', html: escapeHtmlText(raw) };
+    }
+    const target = splitHostPortText(m[2]);
+    const match = splitHostPortText(m[4]);
+    const targetCls = isIPv4Text(target.host) ? 'hl-ip' : 'hl-host';
+    return {
+      kind: 'rule',
+      html: escapeHtmlText(m[1]) +
+        span(targetCls, target.host) + span('hl-port', target.port) +
+        escapeHtmlText(m[3]) +
+        span('hl-host', match.host) + span('hl-port', match.port) +
+        escapeHtmlText(m[5]),
+    };
+  }
+
+  // 整段文本 → HTML（行与行之间用 \n 连接，交给 CSS white-space: pre 渲染）
+  function highlightHostsText(text) {
+    const lines = String(text == null ? '' : text).split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      out.push(highlightHostsLine(lines[i], i + 1).html);
+    }
+    return out.join('\n');
+  }
+
+  // 行号要显示到第几行：最后一个「有文字」的行。
+  // 尾部的空行不占行号（否则回车后行号会无限增长）；
+  // 文本全空时也至少显示第 1 行，方便用户开始输入。
+  function visibleLineCount(text) {
+    const lines = String(text == null ? '' : text).split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i].trim()) return i + 1;
+    }
+    return 1;
+  }
+
   const exports = {
     parseBatchLine,
     parseBatchText,
     compileActiveRules,
     countGroup,
+    highlightHostsLine,
+    highlightHostsText,
+    visibleLineCount,
   };
 
   if (typeof module === 'object' && module.exports) {

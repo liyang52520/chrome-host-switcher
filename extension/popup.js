@@ -54,10 +54,6 @@ function createGroupItem() {
 
   const nameSpan = createNameSpan('', '');
 
-  const countSpan = document.createElement('span');
-  countSpan.className = 'group-count';
-  countSpan.title = '规则数';
-
   const delBtn = document.createElement('button');
   delBtn.type = 'button';
   delBtn.className = 'group-del';
@@ -67,11 +63,10 @@ function createGroupItem() {
 
   li.appendChild(label);
   li.appendChild(nameSpan);
-  li.appendChild(countSpan);
   li.appendChild(delBtn);
 
   // 缓存子元素引用，避免每次 querySelector
-  li._refs = { label, input, slider, nameSpan, countSpan, delBtn };
+  li._refs = { label, input, slider, nameSpan, delBtn };
   return li;
 }
 
@@ -102,7 +97,6 @@ function updateGroupItem(li, g) {
     refs.nameSpan.textContent = g.name;
     refs.nameSpan.title = g.name;
   }
-  refs.countSpan.textContent = String(countGroup(g.content));
   refs.delBtn.dataset.id = g.id;
 }
 
@@ -146,6 +140,44 @@ function setActiveGroup(id) {
 
 // ---- Render: editor ----
 
+// 把当前文本渲染到高亮层。注意 textarea 文字是透明的，颜色全靠这层。
+// 末尾补一个换行：pre 元素会吞掉最后一个换行，导致末行高度比 textarea 少一行。
+function renderHighlight(text) {
+  const el = $('groupHighlight');
+  if (!el) return;
+  const value = String(text == null ? '' : text);
+  el.innerHTML = highlightHostsText(value) + '\n';
+  el.scrollTop = 0;
+  el.scrollLeft = 0;
+}
+
+// 渲染行号。只渲染到最后一行有文字的行（尾随空行不占行号），
+// 且每行用独立 block，保证行高与 textarea 完全一致。
+function renderGutter(text) {
+  const el = $('groupGutter');
+  if (!el) return;
+  const count = visibleLineCount(text);
+  const parts = [];
+  for (let i = 1; i <= count; i++) {
+    parts.push('<span class="gutter-line">' + i + '</span>');
+  }
+  el.innerHTML = parts.join('');
+  el.scrollTop = 0;
+}
+
+// textarea 与高亮层/行号栏滚动同步（内容一致，滚动位置必须一致才不会错位）
+function syncHighlightScroll() {
+  const ta = $('groupContent');
+  const el = $('groupHighlight');
+  const gutter = $('groupGutter');
+  if (!ta) return;
+  if (el) {
+    el.scrollTop = ta.scrollTop;
+    el.scrollLeft = ta.scrollLeft;
+  }
+  if (gutter) gutter.scrollTop = ta.scrollTop;
+}
+
 function renderEditor() {
   const empty = $('editorEmpty');
   const body = $('editorBody');
@@ -159,6 +191,9 @@ function renderEditor() {
   if (empty) empty.hidden = true;
   if (body) body.hidden = false;
   if (ta) ta.value = g.content || '';
+  renderHighlight(g.content || '');
+  renderGutter(g.content || '');
+  syncHighlightScroll();
   refreshParseInfo();
 }
 
@@ -374,8 +409,6 @@ async function save() {
       if (res.error === 'proxyNotRunning') {
         // 规则已存到 storage，只是无法推送到代理；不算失败
         flashSaveHint('规则已保存（代理未运行，启动后会自动推送）', 'ok');
-      } else if (res.error === 'unauthorized') {
-        flashSaveHint('保存失败：token 未配置或错误，请点击 ⚙ 设置', 'err');
       } else {
         flashSaveHint('保存失败：' + (res.error || '未知错误'), 'err');
       }
@@ -518,12 +551,18 @@ $('groupContent').addEventListener('input', async () => {
   if (!g) return;
   const ta = $('groupContent');
   g.content = ta ? ta.value : '';
+  renderHighlight(g.content); // 高亮必须同步刷新，否则打字时颜色落后于文字
+  renderGutter(g.content);    // 行号同理：换行/删行后立刻跟随
+  syncHighlightScroll();
   refreshParseInfo();
-  // 同步左侧规则数（直接改 countSpan，不重建 li）
-  const item = document.querySelector('.group-item[data-id="' + g.id + '"] .group-count');
-  if (item) item.textContent = String(countGroup(g.content));
   scheduleSave();
 });
+
+// 滚动同步：textarea 滚动时高亮层跟随
+$('groupContent').addEventListener('scroll', syncHighlightScroll);
+
+// 拖拽调整 textarea 高度时，overlay 用 inset:0 会自动跟随，无需额外处理。
+// 但横向滚动条出现与否会改变可用宽度，滚动同步已覆盖这一点。
 
 // 关闭 popup 时立即 flush：
 //   1. 强制提交未完成的改名（防止 input 在 popup 关闭瞬间被丢弃）
@@ -556,16 +595,6 @@ $('globalEnabled').addEventListener('change', async (e) => {
       renderGroups();
       return;
     }
-    // 启用失败（代理要求鉴权但未配置 token）：恢复 UI 并提示用户
-    if (state.globalEnabled && res && res.ok === false && res.error === 'tokenNotConfigured') {
-      state.globalEnabled = false;
-      const ge = $('globalEnabled');
-      if (ge) ge.checked = false;
-      flashSaveHint('代理要求鉴权，请先点击 ⚙ 配置 token', 'err');
-      await refreshStatus();
-      renderGroups();
-      return;
-    }
     if (res && res.ok === false) {
       flashSaveHint('切换总开关失败：' + (res.error || '未知错误'), 'err');
     }
@@ -576,140 +605,6 @@ $('globalEnabled').addEventListener('change', async (e) => {
   flashSaveHint(state.globalEnabled ? '代理已启用' : '代理已禁用');
   await refreshStatus();
   renderGroups(); // 刷新组开关的 disabled 状态
-});
-
-// ---- 设置面板（token 配置）----
-
-$('settingsBtn').addEventListener('click', async () => {
-  const overlay = $('settingsOverlay');
-  const input = $('tokenInput');
-  const statusEl = $('tokenStatus');
-  if (!overlay) return;
-  // 打开时从 background 拉取当前 token 配置状态
-  const res = await chrome.runtime.sendMessage({ type: 'getState' });
-  const tokenConfigured = !!(res && res.tokenConfigured);
-  const authRequired = !!(res && res.status && res.status.authRequired);
-  if (input) input.value = ''; // 出于安全考虑不回显已保存的 token
-  if (statusEl) {
-    if (authRequired && !tokenConfigured) {
-      statusEl.textContent = '代理要求鉴权，但尚未配置 token —— 规则推送会失败';
-      statusEl.className = 'token-status err';
-    } else if (tokenConfigured) {
-      statusEl.textContent = '已配置 token';
-      statusEl.className = 'token-status ok';
-    } else {
-      statusEl.textContent = '代理未启用鉴权（可选配置）';
-      statusEl.className = 'token-status';
-    }
-  }
-  overlay.hidden = false;
-});
-
-$('closeSettings').addEventListener('click', () => {
-  $('settingsOverlay').hidden = true;
-});
-
-// 点击遮罩关闭设置面板
-$('settingsOverlay').addEventListener('click', (e) => {
-  if (e.target === e.currentTarget) e.currentTarget.hidden = true;
-});
-
-$('saveTokenBtn').addEventListener('click', async () => {
-  const input = $('tokenInput');
-  const statusEl = $('tokenStatus');
-  const token = input ? input.value.trim() : '';
-  if (!token) {
-    if (statusEl) { statusEl.textContent = '请输入 token'; statusEl.className = 'token-status err'; }
-    return;
-  }
-  const res = await chrome.runtime.sendMessage({ type: 'setToken', token });
-  if (res && res.ok) {
-    if (statusEl) { statusEl.textContent = '✓ token 已保存并验证通过'; statusEl.className = 'token-status ok'; }
-    if (input) input.value = '';
-    setTimeout(() => { $('settingsOverlay').hidden = true; }, 800);
-  } else {
-    const err = (res && res.error) || 'unknown';
-    const msg = err === 'unauthorized' ? 'token 错误，代理拒绝推送' : '保存失败：' + err;
-    if (statusEl) { statusEl.textContent = msg; statusEl.className = 'token-status err'; }
-  }
-});
-
-$('clearTokenBtn').addEventListener('click', async () => {
-  const statusEl = $('tokenStatus');
-  await chrome.runtime.sendMessage({ type: 'setToken', token: '' });
-  const input = $('tokenInput');
-  if (input) input.value = '';
-  if (statusEl) { statusEl.textContent = 'token 已清除（若代理已启用将自动禁用）'; statusEl.className = 'token-status'; }
-  // 清除 token 后代理可能已被禁用，刷新 UI 状态
-  await refreshStatus();
-  renderGroups();
-});
-
-// ---- 导入 / 导出 ----
-
-$('exportBtn').addEventListener('click', () => {
-  const data = {
-    version: 1,
-    exportedAt: new Date().toISOString(),
-    globalEnabled: state.globalEnabled,
-    groups: state.groups,
-  };
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'hostswitcher-export-' + new Date().toISOString().slice(0, 10) + '.json';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  flashSaveHint('已导出 ' + state.groups.length + ' 个组', 'ok');
-});
-
-$('importBtn').addEventListener('click', () => {
-  $('importFileInput').click();
-});
-
-$('importFileInput').addEventListener('change', async (e) => {
-  const file = e && e.target && e.target.files && e.target.files[0];
-  if (!file) return;
-  try {
-    const text = await file.text();
-    const data = JSON.parse(text);
-    if (!data || !Array.isArray(data.groups)) {
-      flashSaveHint('导入失败：文件格式不正确（缺少 groups 数组）', 'err');
-      return;
-    }
-    // 合并策略：同 ID 覆盖，新 ID 追加；用户可选是否保留现有组
-    const existingIds = new Set(state.groups.map((g) => g && g.id).filter(Boolean));
-    const importedNew = data.groups.filter((g) => g && g.id && !existingIds.has(g.id));
-    const importedOverwrite = data.groups.filter((g) => g && g.id && existingIds.has(g.id));
-    let msg = '导入 ' + data.groups.length + ' 个组';
-    if (importedOverwrite.length) msg += '（其中 ' + importedOverwrite.length + ' 个覆盖现有同名组）';
-    if (importedOverwrite.length && !confirm('检测到 ' + importedOverwrite.length + ' 个同 ID 组，是否覆盖？点击取消则仅导入新组')) {
-      // 仅导入新组
-      state.groups = state.groups.concat(importedNew);
-      msg = '导入 ' + importedNew.length + ' 个新组（跳过 ' + importedOverwrite.length + ' 个同 ID 组）';
-    } else {
-      // 覆盖 + 追加
-      const map = new Map(state.groups.map((g) => [g.id, g]));
-      for (const g of data.groups) {
-        if (g && g.id) map.set(g.id, g);
-      }
-      state.groups = Array.from(map.values());
-    }
-    // 选中第一个组
-    if (state.groups.length) state.activeGroupId = state.groups[0].id;
-    renderGroups();
-    renderEditor();
-    await save();
-    flashSaveHint(msg, 'ok');
-  } catch (err) {
-    flashSaveHint('导入失败：' + (err && err.message ? err.message : err), 'err');
-  } finally {
-    // 重置 input 允许重复导入同一文件
-    e.target.value = '';
-  }
 });
 
 // 启动
