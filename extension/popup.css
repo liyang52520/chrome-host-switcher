@@ -99,7 +99,6 @@ code {
   padding: 2px 4px;
   border-radius: 3px;
 }
-.group-item .group-name:hover { background: rgba(0,0,0,.04); }
 .group-del {
   border: none;
   background: transparent;
